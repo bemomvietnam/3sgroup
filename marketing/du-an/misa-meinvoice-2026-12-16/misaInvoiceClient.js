@@ -1,0 +1,271 @@
+const { RateLimiter } = require('./rateLimiter');
+
+const MAX_PER_PUBLISH = 30;
+
+/**
+ * Client Open API "Hóa đơn điện tử" MISA meInvoice:
+ *   GET  /invoice/templates   lấy InvSeries / InvTemplateNo hợp lệ
+ *   POST /invoice/publishing  phát hành, tối đa 30 hóa đơn mỗi lần
+ *   POST /invoice/status      tra trạng thái
+ * Giới hạn 10 lượt / 60 giây: mỗi endpoint có bộ giới hạn riêng (RateLimiter), gọi song song cũng không vượt.
+ *
+ * Chưa thử với MISA thật (thiếu tài khoản sandbox). Cấu trúc trả về đọc theo tài liệu nhóm,
+ * có đọc lệch nhỏ về tên field; cần chạy sandbox để chốt.
+ */
+class MisaInvoiceClient {
+  constructor({ baseUrl, clientId, auth, http, limiterFactory }) {
+    this.baseUrl = baseUrl.replace(/\/$/, '');
+    this.clientId = clientId;
+    this.auth = auth;
+    this.http = http || require('axios');
+    this._mkLimiter = limiterFactory || (() => new RateLimiter({ max: 10, windowMs: 60_000 }));
+    this._limiters = {};
+    this._templateCache = new Map();
+  }
+
+  _limiter(path) {
+    return (this._limiters[path] ??= this._mkLimiter());
+  }
+
+  async _send(method, path, { params, data }) {
+    await this._limiter(path).acquire();
+    const token = await this.auth.getAccessToken();
+    return this.http({
+      method,
+      url: `${this.baseUrl}${path}`,
+      params,
+      data,
+      headers: { 'Content-Type': 'application/json', ClientID: this.clientId, Authorization: `Bearer ${token}` },
+      timeout: 30_000
+    });
+  }
+
+  async _request(method, path, opts = {}) {
+    try {
+      try {
+        return (await this._send(method, path, opts)).data;
+      } catch (err) {
+        // Token hết hạn: lấy token mới rồi thử lại đúng một lần. Lỗi 2FA đi thẳng lên tầng gọi.
+        if (err.response?.status !== 401) throw err;
+        this.auth.invalidate();
+        return (await this._send(method, path, opts)).data;
+      }
+    } catch (err) {
+      if (err.code === 'TwoFactorAuthen') throw err;
+      const e = new Error(`Lỗi gọi MISA ${method.toUpperCase()} ${path}: ${JSON.stringify(err.response?.data ?? err.message)}`);
+      e.httpStatus = err.response?.status;
+      // Không có phản hồi (timeout, mất mạng) thì chưa biết MISA đã nhận chưa
+      e.unknownOutcome = !err.response;
+      throw e;
+    }
+  }
+
+  /** Mẫu hóa đơn hợp lệ. Cache 10 phút theo từng bộ tham số. */
+  async getTemplates({ invoiceWithCode = true, ticket = false, year } = {}) {
+    const y = year ?? new Date().getFullYear();
+    const key = `${invoiceWithCode}|${ticket}|${y}`;
+    const hit = this._templateCache.get(key);
+    if (hit && Date.now() - hit.at < 10 * 60_000) return hit.list;
+    const res = await this._request('get', '/invoice/templates', { params: { invoiceWithCode, ticket, year: y } });
+    const list = MisaInvoiceClient._data(res) ?? [];
+    this._templateCache.set(key, { list: Array.isArray(list) ? list : [], at: Date.now() });
+    return this._templateCache.get(key).list;
+  }
+
+  static _data(res) {
+    let d = res?.Data ?? res;
+    if (typeof d === 'string') {
+      try {
+        d = JSON.parse(d);
+      } catch (_) {
+        /* giữ */
+      }
+    }
+    return d;
+  }
+
+  /**
+   * Phát hành nhiều đơn cùng mẫu, tự cắt từng lô tối đa 30.
+   * Trả về một mảng cùng thứ tự với `orders`: { orderId, ok, refId, transactionId, invNo, invDate, error, unknownOutcome }.
+   * Lỗi từng hóa đơn không làm hỏng cả lô; lô bị lỗi mạng đánh dấu unknownOutcome=true
+   * (KHÔNG gửi lại bừa: phải tra /invoice/status theo RefID trước).
+   */
+  async publishInvoices(orders, template, signType = 2) {
+    const results = [];
+    for (let i = 0; i < orders.length; i += MAX_PER_PUBLISH) {
+      const chunk = orders.slice(i, i + MAX_PER_PUBLISH);
+      const invoiceData = [];
+      const prepared = chunk.map((order) => {
+        try {
+          const inv = mapOrderToInvoiceData(order, template);
+          invoiceData.push(inv);
+          return { order, refId: inv.RefID };
+        } catch (e) {
+          return { order, error: e.message };
+        }
+      });
+      let res = null;
+      let batchError = null;
+      if (invoiceData.length) {
+        try {
+          res = await this._request('post', '/invoice/publishing', { data: { SignType: signType, InvoiceData: invoiceData } });
+        } catch (e) {
+          if (e.code === 'TwoFactorAuthen') throw e;
+          batchError = e;
+        }
+      }
+      const items = res?.PublishInvoiceResult ?? MisaInvoiceClient._data(res)?.PublishInvoiceResult;
+      const byRef = new Map((Array.isArray(items) ? items : []).map((x) => [String(x.RefID), x]));
+      for (const p of prepared) {
+        const orderId = p.order.orderId;
+        if (p.error) {
+          results.push({ orderId, ok: false, error: p.error });
+        } else if (batchError) {
+          results.push({ orderId, ok: false, refId: p.refId, error: batchError.message, unknownOutcome: Boolean(batchError.unknownOutcome) });
+        } else {
+          const r = byRef.get(p.refId);
+          if (r && !r.ErrorCode) {
+            results.push({ orderId, ok: true, refId: p.refId, transactionId: r.TransactionID, invNo: r.InvNo, invDate: r.InvDate });
+          } else if (r) {
+            results.push({ orderId, ok: false, refId: p.refId, error: `${r.ErrorCode}: ${r.DescriptionErrorCode ?? r.ErrorMessage ?? ''}`.trim() });
+          } else {
+            // Lô trả về nhưng không có dòng cho RefID này
+            results.push({ orderId, ok: false, refId: p.refId, error: `MISA không trả kết quả cho RefID ${p.refId}: ${JSON.stringify(res)}`, unknownOutcome: true });
+          }
+        }
+      }
+    }
+    return results;
+  }
+
+  /** Phát hành một đơn (ném lỗi khi thất bại). */
+  async publishInvoice(order, template, signType = 2) {
+    const [r] = await this.publishInvoices([order], template, signType);
+    if (!r.ok) {
+      const e = new Error(`MISA từ chối phát hành hóa đơn cho đơn #${order.orderId}: ${r.error}`);
+      e.unknownOutcome = Boolean(r.unknownOutcome);
+      e.refId = r.refId;
+      throw e;
+    }
+    return { RefID: r.refId, TransactionID: r.transactionId, InvNo: r.invNo, InvDate: r.invDate };
+  }
+
+  /** Tra trạng thái theo TransactionID (inputType=1) hoặc RefID (inputType=2). Tối đa 30 mã mỗi lần. */
+  async getInvoiceStatus(codes, { byRefId = false, invoiceWithCode = true } = {}) {
+    const list = Array.isArray(codes) ? codes : [codes];
+    if (list.length === 0 || list.length > MAX_PER_PUBLISH) throw new Error(`Tra trạng thái cần 1 đến ${MAX_PER_PUBLISH} mã mỗi lần`);
+    return this._request('post', '/invoice/status', { params: { inputType: byRefId ? 2 : 1, invoiceWithCode, invoiceCalcu: false }, data: list });
+  }
+
+  /** Poll tối đa maxAttempts lần, cách intervalMs (tài liệu gợi ý 3-5 giây, 3 lần). */
+  async pollInvoiceStatus(code, { intervalMs = 4000, maxAttempts = 3, byRefId = false, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const result = await this.getInvoiceStatus(code, { byRefId });
+      const d = MisaInvoiceClient._data(result);
+      const status = Array.isArray(d) ? d[0] : d;
+      if (status && !/processing/i.test(String(status.Status ?? status.InvoiceStatus ?? ''))) return status;
+      if (attempt < maxAttempts) await sleep(intervalMs);
+    }
+    throw new Error(`Hóa đơn ${code} vẫn ở trạng thái xử lý sau ${maxAttempts} lần tra cứu`);
+  }
+}
+
+function toYmd(d) {
+  if (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}/.test(d)) return d.slice(0, 10);
+  const dt = d ? new Date(d) : new Date();
+  if (Number.isNaN(dt.getTime())) throw new Error('issueDate không hợp lệ');
+  // Theo giờ Việt Nam (UTC+7) để đơn chốt đêm không lệch sang ngày hôm trước
+  return new Date(dt.getTime() + 7 * 3600_000).toISOString().slice(0, 10);
+}
+
+/**
+ * Đơn CRM -> InvoiceData của MISA. Tên field bên phải (order.xxx, li.xxx) là giả định,
+ * cần đối chiếu với dữ liệu thật của CRM Mẹ và Bé.
+ */
+function mapOrderToInvoiceData(order, template) {
+  if (!order?.orderId) throw new Error('Đơn thiếu orderId');
+  if (!template?.InvSeries || !template?.InvTemplateNo) throw new Error('Thiếu InvSeries/InvTemplateNo');
+  if (!Array.isArray(order.lineItems) || order.lineItems.length === 0) throw new Error(`Đơn #${order.orderId} không có dòng hàng`);
+
+  const items = order.lineItems.map((li, idx) => {
+    const qty = Number(li.quantity);
+    const price = Number(li.unitPrice);
+    if (!(qty > 0) || !(price >= 0)) throw new Error(`Đơn #${order.orderId} dòng ${idx + 1}: số lượng hoặc đơn giá không hợp lệ`);
+    const amountOC = round2(qty * price);
+    const discountAmountOC = round2(li.discountAmount ?? 0);
+    const vatRate = li.vatRate ?? 10;
+    const amountWithoutVATOC = round2(amountOC - discountAmountOC);
+    const vatAmountOC = round2((amountWithoutVATOC * vatRate) / 100);
+    return {
+      ItemType: 1,
+      SortOrder: idx + 1,
+      LineNumber: idx + 1,
+      ItemName: li.productName,
+      ItemCode: li.productCode ?? '',
+      UnitName: li.unit ?? 'Cái',
+      Quantity: qty,
+      UnitPrice: price,
+      AmountOC: amountOC,
+      DiscountRate: li.discountRate ?? 0,
+      DiscountAmountOC: discountAmountOC,
+      AmountWithoutVATOC: amountWithoutVATOC,
+      VATRateName: `${vatRate}%`,
+      VATAmountOC: vatAmountOC
+    };
+  });
+
+  const totalSaleAmountOC = round2(sum(items, (i) => i.AmountOC));
+  const totalDiscountAmountOC = round2(sum(items, (i) => i.DiscountAmountOC));
+  const totalAmountWithoutVATOC = round2(sum(items, (i) => i.AmountWithoutVATOC));
+  const totalVATAmountOC = round2(sum(items, (i) => i.VATAmountOC));
+  const totalAmountOC = round2(totalAmountWithoutVATOC + totalVATAmountOC);
+
+  const taxRateInfo = Object.values(
+    items.reduce((acc, i) => {
+      const a = (acc[i.VATRateName] ??= { VATRateName: i.VATRateName, AmountWithoutVATOC: 0, VATAmountOC: 0 });
+      a.AmountWithoutVATOC = round2(a.AmountWithoutVATOC + i.AmountWithoutVATOC);
+      a.VATAmountOC = round2(a.VATAmountOC + i.VATAmountOC);
+      return acc;
+    }, {})
+  );
+
+  return {
+    RefID: String(order.refId ?? order.orderId), // MISA dùng để chống trùng: giữ ổn định cho một đơn
+    InvSeries: template.InvSeries,
+    InvTemplateNo: template.InvTemplateNo,
+    InvDate: toYmd(order.issueDate),
+    CurrencyCode: 'VND',
+    IsInvoiceSummary: false,
+    PaymentMethodName: order.paymentMethod ?? 'TM/CK',
+    IsSendEmail: Boolean(order.customerEmail),
+    ReceiverName: order.customerName,
+    ReceiverEmail: order.customerEmail ?? '',
+    BuyerLegalName: order.companyName ?? order.customerName,
+    BuyerTaxCode: order.customerTaxCode ?? '',
+    BuyerAddress: order.customerAddress ?? '',
+    BuyerFullName: order.customerName,
+    BuyerPhoneNumber: order.customerPhone ?? '',
+    BuyerEmail: order.customerEmail ?? '',
+    TotalSaleAmountOC: totalSaleAmountOC,
+    TotalSaleAmount: totalSaleAmountOC,
+    TotalDiscountAmountOC: totalDiscountAmountOC,
+    TotalDiscountAmount: totalDiscountAmountOC,
+    TotalAmountWithoutVATOC: totalAmountWithoutVATOC,
+    TotalAmountWithoutVAT: totalAmountWithoutVATOC,
+    TotalVATAmountOC: totalVATAmountOC,
+    TotalVATAmount: totalVATAmountOC,
+    TotalAmountOC: totalAmountOC,
+    TotalAmount: totalAmountOC,
+    OriginalInvoiceDetail: items,
+    TaxRateInfo: taxRateInfo
+  };
+}
+
+function sum(arr, fn) {
+  return arr.reduce((s, x) => s + fn(x), 0);
+}
+function round2(n) {
+  return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
+module.exports = { MisaInvoiceClient, mapOrderToInvoiceData, MAX_PER_PUBLISH };

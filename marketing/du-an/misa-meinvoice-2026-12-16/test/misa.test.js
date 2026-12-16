@@ -1,0 +1,99 @@
+const test = require('node:test');
+const assert = require('node:assert');
+const { RateLimiter } = require('../rateLimiter');
+const { MisaAuth } = require('../misaAuth');
+const { MisaInvoiceClient, mapOrderToInvoiceData } = require('../misaInvoiceClient');
+
+const cfg = { baseUrl: 'https://x.test/api/', clientId: 'cid', clientSecret: 'sec', taxCode: '0100', username: 'u', password: 'p' };
+const noWait = () => new RateLimiter({ max: 1000 });
+
+test('RateLimiter: lượt thứ 11 phải chờ hết cửa sổ 60 giây', async () => {
+  let t = 0;
+  const waits = [];
+  const rl = new RateLimiter({ max: 10, windowMs: 60_000, now: () => t, sleep: async (ms) => { waits.push(ms); t += ms; } });
+  for (let i = 0; i < 10; i++) await rl.acquire();
+  assert.strictEqual(waits.length, 0);
+  await rl.acquire();
+  assert.ok(waits.length >= 1 && t >= 60_000);
+});
+
+test('Auth: gửi đúng header, cache token, chỉ gọi /token một lần cho nhiều lời gọi đồng thời', async () => {
+  let calls = 0, seen;
+  const http = { post: async (url, body, o) => { calls++; seen = { url, body, h: o.headers }; return { data: { Success: true, Data: JSON.stringify({ AccessToken: 'T1', ExpiresIn: 3600 }) } }; } };
+  const a = new MisaAuth({ ...cfg, http, limiter: noWait() });
+  const r = await Promise.all([a.getAccessToken(), a.getAccessToken(), a.getAccessToken()]);
+  assert.deepStrictEqual(r, ['T1', 'T1', 'T1']);
+  await a.getAccessToken();
+  assert.strictEqual(calls, 1);
+  assert.strictEqual(seen.url, 'https://x.test/api/invoice/token');
+  assert.strictEqual(seen.h.ClientID, 'cid');
+  assert.strictEqual(seen.h.ClientSecret, 'sec');
+  assert.strictEqual(seen.body.taxcode, '0100');
+});
+
+test('Auth: 2FA ném TwoFactorAuthen, không gọi /token lại, verify2FA lấy được token', async () => {
+  const urls = [];
+  const http = { post: async (url) => { urls.push(url); return url.endsWith('/2fa') ? { data: { Data: { AccessToken: 'T2', ExpiresIn: 100 } } } : { data: { ErrorCode: 'TwoFactorAuthen', Data: { Default: 'sms' } } }; } };
+  const a = new MisaAuth({ ...cfg, http, limiter: noWait() });
+  await assert.rejects(a.getAccessToken(), (e) => e.code === 'TwoFactorAuthen');
+  await assert.rejects(a.getAccessToken(), (e) => e.code === 'TwoFactorAuthen');
+  assert.strictEqual(urls.length, 1);
+  assert.strictEqual(await a.verify2FA({ otpCode: '123456' }), 'T2');
+  assert.strictEqual(a.needs2FA, false);
+});
+
+const tpl = { InvSeries: '1C26TAA', InvTemplateNo: '1/001' };
+const mkOrder = (i) => ({ orderId: `D${i}`, customerName: 'Khách', issueDate: '2026-12-16', lineItems: [{ productName: 'Bỉm', quantity: 2, unitPrice: 100000, vatRate: 8 }] });
+
+test('mapOrderToInvoiceData: tổng tiền và VAT đúng, ngày dạng chuỗi không lỗi', () => {
+  const inv = mapOrderToInvoiceData(mkOrder(1), tpl);
+  assert.strictEqual(inv.TotalAmountWithoutVATOC, 200000);
+  assert.strictEqual(inv.TotalVATAmountOC, 16000);
+  assert.strictEqual(inv.TotalAmountOC, 216000);
+  assert.strictEqual(inv.InvDate, '2026-12-16');
+  assert.strictEqual(inv.RefID, 'D1');
+});
+
+function mkClient(handler) {
+  const calls = [];
+  const http = async (req) => { calls.push(req); return handler(req); };
+  const auth = { getAccessToken: async () => 'TOK', invalidate() { this.inv = true; } };
+  return { c: new MisaInvoiceClient({ baseUrl: 'https://x.test/api', clientId: 'cid', auth, http, limiterFactory: noWait }), calls, auth };
+}
+
+test('publishInvoices: 65 đơn cắt thành 3 lô 30/30/5, kết quả khớp theo RefID', async () => {
+  const { c, calls } = mkClient((req) => ({ data: { Success: true, PublishInvoiceResult: req.data.InvoiceData.map((d) => ({ RefID: d.RefID, TransactionID: 'TX' + d.RefID, InvNo: '1' })) } }));
+  const orders = Array.from({ length: 65 }, (_, i) => mkOrder(i));
+  const res = await c.publishInvoices(orders, tpl);
+  assert.deepStrictEqual(calls.map((x) => x.data.InvoiceData.length), [30, 30, 5]);
+  assert.ok(res.every((r, i) => r.ok && r.orderId === `D${i}` && r.transactionId === `TXD${i}`));
+  assert.strictEqual(calls[0].headers.Authorization, 'Bearer TOK');
+  assert.strictEqual(calls[0].headers.ClientID, 'cid');
+});
+
+test('publishInvoices: lỗi một hóa đơn không hỏng cả lô; mất mạng đánh dấu unknownOutcome', async () => {
+  const a = mkClient((req) => ({ data: { PublishInvoiceResult: req.data.InvoiceData.map((d, i) => (i === 1 ? { RefID: d.RefID, ErrorCode: 'Dup' } : { RefID: d.RefID, TransactionID: 'T' })) } }));
+  const r1 = await a.c.publishInvoices([mkOrder(0), mkOrder(1)], tpl);
+  assert.deepStrictEqual(r1.map((r) => r.ok), [true, false]);
+  const b = mkClient(() => { throw new Error('ETIMEDOUT'); });
+  const r2 = await b.c.publishInvoices([mkOrder(0)], tpl);
+  assert.strictEqual(r2[0].ok, false);
+  assert.strictEqual(r2[0].unknownOutcome, true);
+});
+
+test('401 thì invalidate token và thử lại đúng một lần', async () => {
+  let n = 0;
+  const { c, auth } = mkClient(() => { if (n++ === 0) { const e = new Error('401'); e.response = { status: 401, data: {} }; throw e; } return { data: { Data: [{ InvSeries: 'A', InvTemplateNo: '1' }] } }; });
+  const t = await c.getTemplates();
+  assert.strictEqual(t.length, 1);
+  assert.strictEqual(auth.inv, true);
+  assert.strictEqual(n, 2);
+});
+
+test('getInvoiceStatus: chặn quá 30 mã và dùng đúng inputType', async () => {
+  const { c, calls } = mkClient(() => ({ data: { Data: [] } }));
+  await assert.rejects(c.getInvoiceStatus(Array.from({ length: 31 }, (_, i) => String(i))));
+  await c.getInvoiceStatus('R1', { byRefId: true });
+  assert.strictEqual(calls[0].params.inputType, 2);
+  assert.strictEqual(calls[0].url, 'https://x.test/api/invoice/status');
+});
