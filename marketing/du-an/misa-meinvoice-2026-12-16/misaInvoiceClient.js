@@ -114,7 +114,11 @@ class MisaInvoiceClient {
           batchError = e;
         }
       }
-      const items = res?.PublishInvoiceResult ?? MisaInvoiceClient._data(res)?.PublishInvoiceResult;
+      // MISA trả PublishInvoiceResult là chuỗi JSON (đã thấy ở sandbox), có thể là mảng khi dùng bản giả
+      let items = res?.PublishInvoiceResult ?? MisaInvoiceClient._data(res)?.PublishInvoiceResult;
+      if (typeof items === 'string') {
+        try { items = JSON.parse(items); } catch { items = null; }
+      }
       const byRef = new Map((Array.isArray(items) ? items : []).map((x) => [String(x.RefID), x]));
       for (const p of prepared) {
         const orderId = p.order.orderId;
@@ -211,11 +215,15 @@ function mapOrderToInvoiceData(order, template) {
       Quantity: qty,
       UnitPrice: price,
       AmountOC: amountOC,
+      Amount: amountOC,
       DiscountRate: li.discountRate ?? 0,
       DiscountAmountOC: discountAmountOC,
+      DiscountAmount: discountAmountOC,
       AmountWithoutVATOC: amountWithoutVATOC,
+      AmountWithoutVAT: amountWithoutVATOC,
       VATRateName: `${vatRate}%`,
-      VATAmountOC: vatAmountOC
+      VATAmountOC: vatAmountOC,
+      VATAmount: vatAmountOC
     };
   });
 
@@ -240,12 +248,16 @@ function mapOrderToInvoiceData(order, template) {
       const a = (acc[i.VATRateName] ??= { VATRateName: i.VATRateName, AmountWithoutVATOC: 0, VATAmountOC: 0 });
       a.AmountWithoutVATOC = round2(a.AmountWithoutVATOC + i.AmountWithoutVATOC);
       a.VATAmountOC = round2(a.VATAmountOC + i.VATAmountOC);
+      a.AmountWithoutVAT = a.AmountWithoutVATOC;
+      a.VATAmount = a.VATAmountOC;
       return acc;
     }, {})
   );
   if (order.totals && taxRateInfo.length === 1) {   // một thuế suất: số dòng tổng của thuế suất đó phải khớp tổng hóa đơn
     taxRateInfo[0].AmountWithoutVATOC = totalAmountWithoutVATOC;
     taxRateInfo[0].VATAmountOC = totalVATAmountOC;
+    taxRateInfo[0].AmountWithoutVAT = totalAmountWithoutVATOC;
+    taxRateInfo[0].VATAmount = totalVATAmountOC;
   }
 
   return {

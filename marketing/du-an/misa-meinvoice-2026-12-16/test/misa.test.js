@@ -122,3 +122,27 @@ test('Auth: sandbox thật trả Data là chuỗi JWT trần, lấy token và h�
   assert.equal(await a.getAccessToken(), jwt);
   assert.ok(Math.abs(a._expiresAt - exp * 1000) < 1000);
 });
+
+test('mapOrderToInvoiceData: dòng hàng và TaxRateInfo có cả field không-OC (MISA đòi Amount)', () => {
+  const inv = mapOrderToInvoiceData(mkOrder(1), tpl);
+  const li = inv.OriginalInvoiceDetail[0];
+  assert.strictEqual(li.Amount, li.AmountOC);
+  assert.strictEqual(li.DiscountAmount, li.DiscountAmountOC);
+  assert.strictEqual(li.AmountWithoutVAT, li.AmountWithoutVATOC);
+  assert.strictEqual(li.VATAmount, li.VATAmountOC);
+  assert.strictEqual(inv.TaxRateInfo[0].AmountWithoutVAT, inv.TaxRateInfo[0].AmountWithoutVATOC);
+  assert.strictEqual(inv.TaxRateInfo[0].VATAmount, inv.TaxRateInfo[0].VATAmountOC);
+});
+
+test('publishInvoices: PublishInvoiceResult là chuỗi JSON thì parse và đọc ErrorCode từng hóa đơn', async () => {
+  const { c } = mkClient((req) => ({ data: { Success: true, PublishInvoiceResult: JSON.stringify([
+    { RefID: req.data.InvoiceData[0].RefID, TransactionID: null, ErrorCode: 'Invalid_[InvoiceDetail.Amount]', DescriptionErrorCode: 'Thiếu thông tin [Amount]' },
+    { RefID: req.data.InvoiceData[1].RefID, TransactionID: 'TX2', InvNo: '7', ErrorCode: null }
+  ]) } }));
+  const [a, b] = await c.publishInvoices([mkOrder(1), mkOrder(2)], tpl);
+  assert.strictEqual(a.ok, false);
+  assert.match(a.error, /Invalid_\[InvoiceDetail\.Amount\]/);
+  assert.ok(!a.unknownOutcome);
+  assert.strictEqual(b.ok, true);
+  assert.strictEqual(b.transactionId, 'TX2');
+});
