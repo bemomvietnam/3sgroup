@@ -76,7 +76,15 @@ app.post('/webhooks/crm/order-paid', verifyCrmSignature(CRM_WEBHOOK_SECRET), asy
       invDate: published.InvDate ?? status?.InvDate,
       invSeries: template.InvSeries
     }).catch((e) => console.warn(`[order-paid] Báo CRM lỗi: ${e.message}`));
-    return res.status(200).json({ ok: true, transactionId: published.TransactionID, refId: published.RefID });
+    return res.status(200).json({
+      ok: true,
+      transactionId: published.TransactionID,
+      refId: published.RefID,
+      invNo: published.InvNo ?? status?.InvNo ?? null,
+      invDate: published.InvDate ?? status?.InvDate ?? null,
+      invSeries: template.InvSeries,
+      invTemplateNo: template.InvTemplateNo
+    });
   } catch (err) {
     console.error('[order-paid] Lỗi phát hành hóa đơn:', err.message);
     if (err.code === 'TwoFactorAuthen') {

@@ -191,11 +191,16 @@ function mapOrderToInvoiceData(order, template) {
     const qty = Number(li.quantity);
     const price = Number(li.unitPrice);
     if (!(qty > 0) || !(price >= 0)) throw new Error(`Đơn #${order.orderId} dòng ${idx + 1}: số lượng hoặc đơn giá không hợp lệ`);
-    const amountOC = round2(qty * price);
     const discountAmountOC = round2(li.discountAmount ?? 0);
     const vatRate = li.vatRate ?? 10;
-    const amountWithoutVATOC = round2(amountOC - discountAmountOC);
-    const vatAmountOC = round2((amountWithoutVATOC * vatRate) / 100);
+    // CRM Mẹ và Bé giá đã gồm VAT và tách VAT một lần trên tổng: CRM gửi sẵn tiền chưa thuế và tiền thuế từng dòng (amountWithoutVat, vatAmount).
+    // Không gửi thì dịch vụ tự tính như cũ (giá chưa gồm VAT).
+    const given = li.amountWithoutVat !== undefined && li.amountWithoutVat !== null;
+    const amountWithoutVATOC = given ? round2(li.amountWithoutVat) : round2(qty * price - discountAmountOC);
+    const amountOC = given ? round2(amountWithoutVATOC + discountAmountOC) : round2(qty * price);
+    const vatAmountOC = given && li.vatAmount !== undefined && li.vatAmount !== null
+      ? round2(li.vatAmount)
+      : round2((amountWithoutVATOC * vatRate) / 100);
     return {
       ItemType: 1,
       SortOrder: idx + 1,
@@ -216,9 +221,19 @@ function mapOrderToInvoiceData(order, template) {
 
   const totalSaleAmountOC = round2(sum(items, (i) => i.AmountOC));
   const totalDiscountAmountOC = round2(sum(items, (i) => i.DiscountAmountOC));
-  const totalAmountWithoutVATOC = round2(sum(items, (i) => i.AmountWithoutVATOC));
-  const totalVATAmountOC = round2(sum(items, (i) => i.VATAmountOC));
-  const totalAmountOC = round2(totalAmountWithoutVATOC + totalVATAmountOC);
+  let totalAmountWithoutVATOC = round2(sum(items, (i) => i.AmountWithoutVATOC));
+  let totalVATAmountOC = round2(sum(items, (i) => i.VATAmountOC));
+  let totalAmountOC = round2(totalAmountWithoutVATOC + totalVATAmountOC);
+  // CRM gửi tổng đã tính (order.totals): dùng đúng số này làm tổng hóa đơn, vì CRM tách VAT một lần trên tổng nên tổng dòng có thể lệch 1 đồng.
+  const t = order.totals;
+  if (t && t.amountWithoutVat !== undefined && t.vatAmount !== undefined && t.amount !== undefined) {
+    totalAmountWithoutVATOC = round2(t.amountWithoutVat);
+    totalVATAmountOC = round2(t.vatAmount);
+    totalAmountOC = round2(t.amount);
+    if (Math.abs(totalAmountWithoutVATOC + totalVATAmountOC - totalAmountOC) > 0.01) {
+      throw new Error(`Đơn #${order.orderId}: tổng chưa thuế cộng thuế khác tổng thanh toán`);
+    }
+  }
 
   const taxRateInfo = Object.values(
     items.reduce((acc, i) => {
@@ -228,6 +243,10 @@ function mapOrderToInvoiceData(order, template) {
       return acc;
     }, {})
   );
+  if (order.totals && taxRateInfo.length === 1) {   // một thuế suất: số dòng tổng của thuế suất đó phải khớp tổng hóa đơn
+    taxRateInfo[0].AmountWithoutVATOC = totalAmountWithoutVATOC;
+    taxRateInfo[0].VATAmountOC = totalVATAmountOC;
+  }
 
   return {
     RefID: String(order.refId ?? order.orderId), // MISA dùng để chống trùng: giữ ổn định cho một đơn

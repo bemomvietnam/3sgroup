@@ -97,3 +97,19 @@ test('getInvoiceStatus: chặn quá 30 mã và dùng đúng inputType', async ()
   assert.strictEqual(calls[0].params.inputType, 2);
   assert.strictEqual(calls[0].url, 'https://x.test/api/invoice/status');
 });
+
+test('mapOrderToInvoiceData: đơn CRM giá đã gồm VAT, dùng tiền chưa thuế và tổng CRM gửi sẵn', () => {
+  const tpl = { InvSeries: 'C26TAA', InvTemplateNo: '1/001' };
+  const inv = mapOrderToInvoiceData({
+    orderId: 'DH1', refId: 'CRM-DH1-ab12', customerName: 'An',
+    lineItems: [{ productName: 'Tã', quantity: 2, unitPrice: 100, amountWithoutVat: 200, vatAmount: 20, vatRate: 10 },
+                { productName: 'Quà', quantity: 1, unitPrice: 0, amountWithoutVat: 0, vatAmount: 0, vatRate: 10 }],
+    totals: { amountWithoutVat: 200, vatAmount: 20, amount: 220 }
+  }, tpl);
+  assert.strictEqual(inv.RefID, 'CRM-DH1-ab12');
+  assert.strictEqual(inv.TotalAmountOC, 220);
+  assert.strictEqual(inv.TotalVATAmountOC, 20);
+  assert.strictEqual(inv.TaxRateInfo[0].AmountWithoutVATOC, 200);
+  assert.throws(() => mapOrderToInvoiceData({ orderId: 'X', customerName: 'A', lineItems: [{ productName: 'a', quantity: 1, unitPrice: 1 }],
+    totals: { amountWithoutVat: 1, vatAmount: 1, amount: 5 } }, tpl), /khác tổng/);
+});
