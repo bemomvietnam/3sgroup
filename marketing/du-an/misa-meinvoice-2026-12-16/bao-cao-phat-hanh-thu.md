@@ -33,6 +33,6 @@ RAW /invoice/status {"Success":true,"ErrorCode":null,"DescriptionErrorCode":null
 
 ### InvoiceData khớp hay lệch
 - KHỚP: bộ field gửi ở lần 2 được MISA chấp nhận, không báo thiếu field nào.
-- Chưa kiểm chứng: hóa đơn nhiều dòng, có chiết khấu, nhiều thuế suất, có mã số thuế/email người mua, `IsSendEmail=true`; cách tra status trả ra chi tiết hóa đơn; ghi chú: đây là hóa đơn thật trên sandbox mang số 00000606, cần chủ quyết có hủy hay giữ.
+- Chưa kiểm chứng: hóa đơn nhiều dòng, có chiết khấu, nhiều thuế suất, có mã số thuế/email người mua, `IsSendEmail=true`; cách tra status trả ra chi tiết hóa đơn; ghi chú: đây là hóa đơn thật trên sandbox mang số 00000606, chủ đã quyết giữ, không hủy (tin #10577).
 
 Người làm báo cáo: Quỳnh, Trưởng phòng Marketing.
