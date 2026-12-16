@@ -4,6 +4,7 @@ const axios = require('axios');
 
 const { MisaAuth } = require('./misaAuth');
 const { MisaInvoiceClient, MAX_PER_PUBLISH } = require('./misaInvoiceClient');
+const { moiTruongDichVu } = require('./moiTruong');
 const { verifyCrmSignature, requireAdminToken } = require('./verifySignature');
 
 const {
@@ -15,6 +16,7 @@ const {
   MISA_PASSWORD,
   MISA_TOKEN_CACHE,
   MISA_ADMIN_TOKEN,
+  MISA_MOI_TRUONG,
   CRM_WEBHOOK_SECRET,
   CRM_CALLBACK_URL,
   CRM_CALLBACK_TOKEN,
@@ -154,6 +156,6 @@ app.post('/admin/misa/2fa', requireAdminToken(MISA_ADMIN_TOKEN), async (req, res
   }
 });
 
-app.get('/health', (_req, res) => res.json({ ok: true, needs2FA: auth.needs2FA }));
+app.get('/health', (_req, res) => res.json({ ok: true, needs2FA: auth.needs2FA, moiTruong: moiTruongDichVu(MISA_MOI_TRUONG) }));
 
 app.listen(PORT, () => console.log(`MISA <-> CRM integration đang chạy tại cổng ${PORT}`));

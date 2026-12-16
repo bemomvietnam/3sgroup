@@ -146,3 +146,10 @@ test('publishInvoices: PublishInvoiceResult là chuỗi JSON thì parse và đ�
   assert.strictEqual(b.ok, true);
   assert.strictEqual(b.transactionId, 'TX2');
 });
+
+test('moiTruongDichVu: chỉ nhận thu/that do chủ khai, còn lại là chưa xác nhận', () => {
+  const { moiTruongDichVu } = require('../moiTruong');
+  assert.strictEqual(moiTruongDichVu('thu'), 'thu');
+  assert.strictEqual(moiTruongDichVu(' THAT '), 'that');
+  for (const v of [undefined, '', 'sandbox', 'https://developer.misa.vn']) assert.strictEqual(moiTruongDichVu(v), 'chua_xac_nhan');
+});
