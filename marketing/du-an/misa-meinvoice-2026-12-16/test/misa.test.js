@@ -113,3 +113,12 @@ test('mapOrderToInvoiceData: đơn CRM giá đã gồm VAT, dùng tiền chưa t
   assert.throws(() => mapOrderToInvoiceData({ orderId: 'X', customerName: 'A', lineItems: [{ productName: 'a', quantity: 1, unitPrice: 1 }],
     totals: { amountWithoutVat: 1, vatAmount: 1, amount: 5 } }, tpl), /khác tổng/);
 });
+
+test('Auth: sandbox thật trả Data là chuỗi JWT trần, lấy token và hạn từ claim exp', async () => {
+  const exp = Math.floor(Date.now() / 1000) + 14 * 86400;
+  const jwt = ['aGVhZGVy', Buffer.from(JSON.stringify({ exp })).toString('base64url'), 'c2ln'].join('.');
+  const http = { post: async () => ({ data: { Success: true, ErrorCode: null, Data: jwt, CustomData: '{"TwoFactorEnabled":true}' } }) };
+  const a = new MisaAuth({ baseUrl: 'https://x', clientId: 'C', clientSecret: 'S', taxCode: '1', username: 'u', password: 'p', http });
+  assert.equal(await a.getAccessToken(), jwt);
+  assert.ok(Math.abs(a._expiresAt - exp * 1000) < 1000);
+});

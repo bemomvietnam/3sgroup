@@ -109,6 +109,17 @@ class MisaAuth {
 
   _extractToken(data) {
     const d = MisaAuth._body(data) || {};
+    // Sandbox thật (16/12/2026): Data là chuỗi JWT trần, không có AccessToken/ExpiresIn; hạn nằm trong claim exp
+    if (typeof d === 'string') {
+      if (!/^[\w-]+\.[\w-]+\.[\w-]+$/.test(d)) return null;
+      let expMs = 0;
+      try {
+        expMs = Number(JSON.parse(Buffer.from(d.split('.')[1], 'base64url').toString('utf8')).exp) * 1000;
+      } catch (_) {
+        /* không đọc được exp */
+      }
+      return { token: d, refreshToken: null, expiresAt: Number.isFinite(expMs) && expMs > Date.now() ? expMs : Date.now() + 3600 * 1000 };
+    }
     const token = d.AccessToken ?? d.access_token ?? d.Token ?? d.token;
     if (!token) return null;
     const expiresInSec = Number(d.ExpiresIn ?? d.expires_in);
