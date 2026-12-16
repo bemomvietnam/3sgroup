@@ -1,0 +1,16 @@
+{
+  "name": "misa-crm-integration",
+  "version": "0.2.0",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "check": "node --check server.js && node --check misaAuth.js && node --check misaInvoiceClient.js && node --check rateLimiter.js && node --check verifySignature.js",
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "axios": "^1.7.0",
+    "dotenv": "^16.4.0",
+    "express": "^4.19.0"
+  }
+}
