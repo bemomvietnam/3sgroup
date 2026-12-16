@@ -191,11 +191,22 @@ function mapOrderToInvoiceData(order, template) {
   if (!template?.InvSeries || !template?.InvTemplateNo) throw new Error('Thiếu InvSeries/InvTemplateNo');
   if (!Array.isArray(order.lineItems) || order.lineItems.length === 0) throw new Error(`Đơn #${order.orderId} không có dòng hàng`);
 
+  // Chiết khấu cả đơn (CRM gửi order.discountRate % và order.discountAmount đồng chưa thuế). CRM thường gửi sẵn chiết khấu từng dòng
+  // (li.discountAmount); dòng nào chưa có số chia sẵn (đơn nhiều thuế suất gọi thẳng dịch vụ) thì chia theo tỷ lệ chung theo thành tiền dòng,
+  // phần dư chia cho phần lẻ lớn nhất để tổng dòng đúng bằng order.discountAmount.
+  const orderDiscount = order.discountAmount === undefined || order.discountAmount === null ? null : round2(order.discountAmount);
+  if (orderDiscount !== null && !(orderDiscount >= 0)) throw new Error(`Đơn #${order.orderId}: số tiền chiết khấu không hợp lệ`);
+  const preSplit = order.lineItems.some((li) => li.discountAmount !== undefined && li.discountAmount !== null && Number(li.discountAmount) !== 0);
+  let shareByLine = null;
+  if (orderDiscount > 0 && !preSplit) {
+    const gross = order.lineItems.map((li) => round2(Number(li.quantity) * Number(li.unitPrice)));
+    shareByLine = allocate(orderDiscount, gross);
+  }
   const items = order.lineItems.map((li, idx) => {
     const qty = Number(li.quantity);
     const price = Number(li.unitPrice);
     if (!(qty > 0) || !(price >= 0)) throw new Error(`Đơn #${order.orderId} dòng ${idx + 1}: số lượng hoặc đơn giá không hợp lệ`);
-    const discountAmountOC = round2(li.discountAmount ?? 0);
+    const discountAmountOC = shareByLine ? shareByLine[idx] : round2(li.discountAmount ?? 0);
     const vatRate = li.vatRate ?? 10;
     // CRM Mẹ và Bé giá đã gồm VAT và tách VAT một lần trên tổng: CRM gửi sẵn tiền chưa thuế và tiền thuế từng dòng (amountWithoutVat, vatAmount).
     // Không gửi thì dịch vụ tự tính như cũ (giá chưa gồm VAT).
@@ -216,7 +227,7 @@ function mapOrderToInvoiceData(order, template) {
       UnitPrice: price,
       AmountOC: amountOC,
       Amount: amountOC,
-      DiscountRate: li.discountRate ?? 0,
+      DiscountRate: li.discountRate ?? (shareByLine ? (order.discountRate ?? 0) : 0),
       DiscountAmountOC: discountAmountOC,
       DiscountAmount: discountAmountOC,
       AmountWithoutVATOC: amountWithoutVATOC,
@@ -229,6 +240,9 @@ function mapOrderToInvoiceData(order, template) {
 
   const totalSaleAmountOC = round2(sum(items, (i) => i.AmountOC));
   const totalDiscountAmountOC = round2(sum(items, (i) => i.DiscountAmountOC));
+  if (orderDiscount !== null && Math.abs(totalDiscountAmountOC - orderDiscount) > 0.01) {
+    throw new Error(`Đơn #${order.orderId}: chiết khấu các dòng ${totalDiscountAmountOC} khác chiết khấu cả đơn ${orderDiscount}`);
+  }
   let totalAmountWithoutVATOC = round2(sum(items, (i) => i.AmountWithoutVATOC));
   let totalVATAmountOC = round2(sum(items, (i) => i.VATAmountOC));
   let totalAmountOC = round2(totalAmountWithoutVATOC + totalVATAmountOC);
@@ -277,6 +291,7 @@ function mapOrderToInvoiceData(order, template) {
     BuyerFullName: order.customerName,
     BuyerPhoneNumber: order.customerPhone ?? '',
     BuyerEmail: order.customerEmail ?? '',
+    DiscountRate: Number(order.discountRate ?? 0),
     TotalSaleAmountOC: totalSaleAmountOC,
     TotalSaleAmount: totalSaleAmountOC,
     TotalDiscountAmountOC: totalDiscountAmountOC,
@@ -290,6 +305,21 @@ function mapOrderToInvoiceData(order, template) {
     OriginalInvoiceDetail: items,
     TaxRateInfo: taxRateInfo
   };
+}
+
+/** Chia số nguyên `total` theo trọng số, cộng lại đúng bằng total (phần dư cho phần lẻ lớn nhất, bằng nhau thì dòng đứng trước). */
+function allocate(total, weights) {
+  const s = weights.reduce((a, b) => a + b, 0);
+  if (!(s > 0)) throw new Error('Không có dòng nào có giá trị để chia chiết khấu');
+  const base = weights.map((w) => Math.floor((total * w) / s));
+  let rest = Math.round(total - base.reduce((a, b) => a + b, 0));
+  const order = weights.map((w, i) => ({ i, frac: (total * w) / s - Math.floor((total * w) / s) })).sort((a, b) => b.frac - a.frac || a.i - b.i);
+  for (const o of order) {
+    if (rest <= 0) break;
+    base[o.i] += 1;
+    rest -= 1;
+  }
+  return base;
 }
 
 function sum(arr, fn) {

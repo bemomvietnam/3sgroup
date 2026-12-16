@@ -153,3 +153,67 @@ test('moiTruongDichVu: chỉ nhận thu/that do chủ khai, còn lại là chưa
   assert.strictEqual(moiTruongDichVu(' THAT '), 'that');
   for (const v of [undefined, '', 'sandbox', 'https://developer.misa.vn']) assert.strictEqual(moiTruongDichVu(v), 'chua_xac_nhan');
 });
+
+const tplCk = { InvSeries: 'C26TAA', InvTemplateNo: '1/001' };
+
+test('chiết khấu cả đơn: CRM gửi sẵn từng dòng, hóa đơn có DiscountRate, DiscountAmount, chưa thuế và thuế khớp tổng', () => {
+  const inv = mapOrderToInvoiceData({
+    orderId: 'DH2', customerName: 'An', discountRate: 22, discountAmount: 311667,
+    lineItems: [{ productName: 'Thùng', quantity: 1, unitPrice: 1416667, discountRate: 22, discountAmount: 311667, amountWithoutVat: 1105000, vatAmount: 88400, vatRate: 8 }],
+    totals: { amountWithoutVat: 1105000, vatAmount: 88400, amount: 1193400 }
+  }, tplCk);
+  assert.strictEqual(inv.DiscountRate, 22);
+  assert.strictEqual(inv.TotalDiscountAmountOC, 311667);
+  assert.strictEqual(inv.TotalDiscountAmount, 311667);
+  assert.strictEqual(inv.TotalSaleAmountOC, 1416667);
+  assert.strictEqual(inv.TotalAmountWithoutVATOC, 1105000);
+  assert.strictEqual(inv.TotalAmountOC, 1193400);
+  const l = inv.OriginalInvoiceDetail[0];
+  assert.deepStrictEqual([l.DiscountRate, l.DiscountAmountOC, l.DiscountAmount, l.AmountOC, l.AmountWithoutVATOC], [22, 311667, 311667, 1416667, 1105000]);
+  assert.strictEqual(inv.TaxRateInfo[0].AmountWithoutVATOC, 1105000);
+});
+
+test('chiết khấu cả đơn: không giảm thì DiscountRate 0, tổng chiết khấu 0', () => {
+  const inv = mapOrderToInvoiceData({ orderId: 'DH3', customerName: 'An', lineItems: [{ productName: 'a', quantity: 2, unitPrice: 100, vatRate: 10 }] }, tplCk);
+  assert.strictEqual(inv.DiscountRate, 0);
+  assert.strictEqual(inv.TotalDiscountAmountOC, 0);
+});
+
+test('chiết khấu cả đơn, nhiều thuế suất: chia theo tỷ lệ chung lên từng dòng, thuế tính sau chiết khấu, tổng khớp', () => {
+  // 3 dòng 300.000 (10%), 200.000 (8%), 150.000 (5%) chưa thuế, giảm 10% = 65.000
+  const inv = mapOrderToInvoiceData({
+    orderId: 'DH4', customerName: 'An', discountRate: 10, discountAmount: 65000,
+    lineItems: [{ productName: 'a', quantity: 2, unitPrice: 150000, vatRate: 10 },
+                { productName: 'b', quantity: 1, unitPrice: 200000, vatRate: 8 },
+                { productName: 'c', quantity: 3, unitPrice: 50000, vatRate: 5 }]
+  }, tplCk);
+  const d = inv.OriginalInvoiceDetail;
+  assert.deepStrictEqual(d.map((x) => x.DiscountAmountOC), [30000, 20000, 15000]);
+  assert.deepStrictEqual(d.map((x) => x.DiscountRate), [10, 10, 10]);
+  assert.deepStrictEqual(d.map((x) => x.AmountWithoutVATOC), [270000, 180000, 135000]);
+  assert.deepStrictEqual(d.map((x) => x.VATAmountOC), [27000, 14400, 6750]);
+  assert.strictEqual(inv.TotalDiscountAmountOC, 65000);
+  assert.strictEqual(inv.TotalAmountWithoutVATOC, 585000);
+  assert.strictEqual(inv.TotalVATAmountOC, 48150);
+  assert.strictEqual(inv.TotalAmountOC, 633150);
+  assert.strictEqual(inv.TaxRateInfo.length, 3);
+  assert.strictEqual(inv.TaxRateInfo.reduce((s, x) => s + x.VATAmountOC, 0), 48150);
+});
+
+test('chiết khấu cả đơn: phần dư làm tròn chia đủ, tổng dòng đúng bằng chiết khấu cả đơn', () => {
+  const inv = mapOrderToInvoiceData({
+    orderId: 'DH5', customerName: 'An', discountRate: 10, discountAmount: 10,
+    lineItems: [{ productName: 'a', quantity: 1, unitPrice: 100, vatRate: 8 }, { productName: 'b', quantity: 1, unitPrice: 100, vatRate: 10 },
+                { productName: 'c', quantity: 1, unitPrice: 100, vatRate: 10 }]
+  }, tplCk);
+  const d = inv.OriginalInvoiceDetail.map((x) => x.DiscountAmountOC);
+  assert.deepStrictEqual(d, [4, 3, 3]);
+  assert.strictEqual(inv.TotalDiscountAmountOC, 10);
+});
+
+test('chiết khấu cả đơn: tổng chiết khấu các dòng khác chiết khấu cả đơn thì từ chối, không gửi', () => {
+  assert.throws(() => mapOrderToInvoiceData({
+    orderId: 'DH6', customerName: 'An', discountRate: 10, discountAmount: 500,
+    lineItems: [{ productName: 'a', quantity: 1, unitPrice: 100, discountAmount: 20, amountWithoutVat: 80, vatAmount: 8, vatRate: 10 }]
+  }, tplCk), /khác chiết khấu cả đơn/);
+});
